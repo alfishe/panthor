@@ -1409,8 +1409,9 @@ cs_slot_process_fault_event_locked(struct panthor_device *ptdev,
 	if (queue) {
 		u64 cs_extract = queue->iface.output->extract;
 		struct panthor_job *job;
+		unsigned long flags;
 
-		spin_lock(&queue->fence_ctx.lock);
+		spin_lock_irqsave(&queue->fence_ctx.lock, flags);
 		list_for_each_entry(job, &queue->fence_ctx.in_flight_jobs, node) {
 			if (cs_extract >= job->ringbuf.end)
 				continue;
@@ -1420,7 +1421,7 @@ cs_slot_process_fault_event_locked(struct panthor_device *ptdev,
 
 			dma_fence_set_error(job->done_fence, -EINVAL);
 		}
-		spin_unlock(&queue->fence_ctx.lock);
+		spin_unlock_irqrestore(&queue->fence_ctx.lock, flags);
 	}
 
 	drm_warn(&ptdev->base,
@@ -2056,6 +2057,7 @@ group_term_post_processing(struct panthor_group *group)
 {
 	struct panthor_job *job, *tmp;
 	LIST_HEAD(faulty_jobs);
+	unsigned long flags;
 	bool cookie;
 	u32 i = 0;
 
@@ -2078,13 +2080,13 @@ group_term_post_processing(struct panthor_group *group)
 		if (!queue)
 			continue;
 
-		spin_lock(&queue->fence_ctx.lock);
+		spin_lock_irqsave(&queue->fence_ctx.lock, flags);
 		list_for_each_entry_safe(job, tmp, &queue->fence_ctx.in_flight_jobs, node) {
 			list_move_tail(&job->node, &faulty_jobs);
 			dma_fence_set_error(job->done_fence, err);
 			dma_fence_signal_locked(job->done_fence);
 		}
-		spin_unlock(&queue->fence_ctx.lock);
+		spin_unlock_irqrestore(&queue->fence_ctx.lock, flags);
 
 		/* Manually update the syncobj seqno to unblock waiters. */
 		syncobj = group->syncobjs->kmap + (i * sizeof(*syncobj));
@@ -2953,6 +2955,7 @@ static void group_sync_upd_work(struct work_struct *work)
 		container_of(work, struct panthor_group, sync_upd_work);
 	struct panthor_job *job, *job_tmp;
 	LIST_HEAD(done_jobs);
+	unsigned long flags;
 	u32 queue_idx;
 	bool cookie;
 
@@ -2966,7 +2969,7 @@ static void group_sync_upd_work(struct work_struct *work)
 
 		syncobj = group->syncobjs->kmap + (queue_idx * sizeof(*syncobj));
 
-		spin_lock(&queue->fence_ctx.lock);
+		spin_lock_irqsave(&queue->fence_ctx.lock, flags);
 		list_for_each_entry_safe(job, job_tmp, &queue->fence_ctx.in_flight_jobs, node) {
 			if (syncobj->seqno < job->done_fence->seqno)
 				break;
@@ -2974,7 +2977,7 @@ static void group_sync_upd_work(struct work_struct *work)
 			list_move_tail(&job->node, &done_jobs);
 			dma_fence_signal_locked(job->done_fence);
 		}
-		spin_unlock(&queue->fence_ctx.lock);
+		spin_unlock_irqrestore(&queue->fence_ctx.lock, flags);
 	}
 	dma_fence_end_signalling(cookie);
 
@@ -3180,6 +3183,7 @@ queue_run_job(struct drm_sched_job *sched_job)
 	struct panthor_job_cs_params cs_params;
 	struct dma_fence *done_fence;
 	int ret;
+	unsigned long flags;
 
 	/* Stream size is zero, nothing to do except making sure all previously
 	 * submitted jobs are done before we signal the
@@ -3219,9 +3223,9 @@ queue_run_job(struct drm_sched_job *sched_job)
 	job->ringbuf.end = job->ringbuf.start + (instrs.count * sizeof(u64));
 
 	panthor_job_get(&job->base);
-	spin_lock(&queue->fence_ctx.lock);
+	spin_lock_irqsave(&queue->fence_ctx.lock, flags);
 	list_add_tail(&job->node, &queue->fence_ctx.in_flight_jobs);
-	spin_unlock(&queue->fence_ctx.lock);
+	spin_unlock_irqrestore(&queue->fence_ctx.lock, flags);
 
 	/* Make sure the ring buffer is updated before the INSERT
 	 * register.
