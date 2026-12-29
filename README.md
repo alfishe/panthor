@@ -28,9 +28,9 @@ unmapped the memory at once, and then:
 
 ## The changes
 
-The first commit is the vendor's driver, unmodified (`drivers/gpu/drm/panthor` of
-[armbian/linux-rockchip](https://github.com/armbian/linux-rockchip), commit `ca8deded5f72`). Every later change of the
-driver is a commit of its own:
+Branch `main` is the vendor's driver, unmodified (`drivers/gpu/drm/panthor` of
+[armbian/linux-rockchip](https://github.com/armbian/linux-rockchip), commit `ca8deded5f72`). The default branch,
+`fix/vm-teardown`, adds the fixes, [one commit each](https://github.com/alfishe/panthor/compare/main...fix/vm-teardown):
 
 | Commit | What it does | Runs with faults |
 |---|---|---|
