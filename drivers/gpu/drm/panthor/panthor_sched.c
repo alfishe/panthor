@@ -1907,7 +1907,7 @@ group_can_run(struct panthor_group *group)
 	return group->state != PANTHOR_CS_GROUP_TERMINATED &&
 	       group->state != PANTHOR_CS_GROUP_UNKNOWN_STATE &&
 	       !group->destroyed && group->fatal_queues == 0 &&
-	       !group->timedout;
+	       !group->timedout && !panthor_vm_is_destroyed(group->vm);
 }
 
 static void
@@ -2658,18 +2658,76 @@ void panthor_sched_report_mmu_fault(struct panthor_device *ptdev)
 		panthor_sched_immediate_tick(ptdev);
 }
 
-void panthor_sched_prepare_for_vm_destruction(struct panthor_device *ptdev)
+/**
+ * panthor_sched_prepare_for_vm_destruction() - Stop all groups using a VM
+ * @ptdev: Device.
+ * @vm: VM about to be destroyed.
+ *
+ * The FW accesses the VM of a group, the heap contexts for instance, whenever
+ * it suspends, resumes or terminates that group. Userspace can destroy a VM
+ * without destroying all of its groups first, so groups might still be on slot
+ * or be scheduled again later. Flag the VM as destroyed, which makes all its
+ * groups unusable, and wait until none of them is on slot: nothing in the VM
+ * can be accessed by the GPU after that point.
+ */
+void panthor_sched_prepare_for_vm_destruction(struct panthor_device *ptdev,
+					      struct panthor_vm *vm)
 {
-	/* FW can write out internal state, like the heap context, during CSG
-	 * suspend. It is therefore important that the scheduler has fully
-	 * evicted any pending and related groups before VM destruction can
-	 * safely continue. Failure to do so can lead to GPU page faults.
-	 * A controlled termination of a Panthor instance involves destroying
-	 * the group(s) before the VM. This means any relevant group eviction
-	 * has already been initiated by this point, and we just need to
-	 * ensure that any pending tick_work() has been completed.
+	struct panthor_scheduler *sched = ptdev->scheduler;
+	struct panthor_group *group, *tmp;
+	bool on_slot = false;
+	u32 i;
+
+	mutex_lock(&sched->reset.lock);
+	mutex_lock(&sched->lock);
+
+	/* Done with the scheduler lock held, so group_can_run() can't change
+	 * in the middle of a tick.
 	 */
-	flush_work(&ptdev->scheduler->tick_work.work);
+	panthor_vm_set_destroyed(vm);
+
+	/* All groups are off slot during a reset, and panthor_group_start()
+	 * takes care of the ones that can't run anymore.
+	 */
+	if (atomic_read(&sched->reset.in_progress))
+		goto out_unlock;
+
+	for (i = 0; i < sched->csg_slot_count; i++) {
+		group = sched->csg_slots[i].group;
+		if (group && group->vm == vm)
+			on_slot = true;
+	}
+
+	for (i = 0; i < PANTHOR_CSG_PRIORITY_COUNT; i++) {
+		struct list_head *queues[] = {
+			&sched->groups.runnable[i],
+			&sched->groups.idle[i],
+		};
+
+		for (u32 j = 0; j < ARRAY_SIZE(queues); j++) {
+			list_for_each_entry_safe(group, tmp, queues[j], run_node) {
+				if (group->vm != vm)
+					continue;
+
+				list_del_init(&group->run_node);
+				list_del_init(&group->wait_node);
+				group_queue_work(group, term);
+			}
+		}
+	}
+
+	/* The tick terminates the groups that can't run anymore. */
+	if (on_slot)
+		sched_queue_delayed_work(sched, tick, 0);
+
+out_unlock:
+	mutex_unlock(&sched->lock);
+	mutex_unlock(&sched->reset.lock);
+
+	/* Groups destroyed right before the VM might still be on their way out,
+	 * so wait even if we didn't queue the tick ourselves.
+	 */
+	flush_work(&sched->tick_work.work);
 }
 
 void panthor_sched_resume(struct panthor_device *ptdev)
