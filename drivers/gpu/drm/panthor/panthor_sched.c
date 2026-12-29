@@ -391,6 +391,39 @@ struct panthor_queue {
 	u8 priority;
 #define CSF_MAX_QUEUE_PRIO	GENMASK(3, 0)
 
+	/**
+	 * @heap: Tiler heap state saved while the group is not on slot.
+	 *
+	 * Protected by the scheduler lock.
+	 */
+	struct {
+		/**
+		 * @chunk: Last chunk passed to the FW.
+		 *
+		 * When a group is resumed, the FW acknowledges a tiler OOM
+		 * event that was pending by itself, and takes the chunk found
+		 * in the CS input interface as our answer. So it has to be the
+		 * chunk of this queue, not what is left from the group that
+		 * used the slot before.
+		 */
+		u64 chunk;
+
+		/** @oom: The heap information that came with a tiler OOM event. */
+		struct panthor_heap_oom_info {
+			/** @heap_address: GPU address of the heap context. */
+			u64 heap_address;
+
+			/** @vt_start: Number of vertex/tiling operations started. */
+			u32 vt_start;
+
+			/** @vt_end: Number of vertex/tiling operations completed. */
+			u32 vt_end;
+
+			/** @frag_end: Number of fragment operations completed. */
+			u32 frag_end;
+		} oom;
+	} heap;
+
 	/** @ringbuf: Command stream ring-buffer. */
 	struct panthor_kernel_bo *ringbuf;
 
@@ -573,6 +606,14 @@ struct panthor_group {
 
 	/** @tiler_oom: Mask of queues that have a tiler OOM event to process. */
 	atomic_t tiler_oom;
+
+	/**
+	 * @suspended_tiler_oom: Mask of queues suspended with a tiler OOM event pending.
+	 *
+	 * The group can't be resumed until this is zero, because the FW needs
+	 * the new chunk at that point. Protected by the scheduler lock.
+	 */
+	u32 suspended_tiler_oom;
 
 	/** @queue_count: Number of queues in this group. */
 	u32 queue_count;
@@ -1000,6 +1041,70 @@ group_bind_locked(struct panthor_group *group, u32 csg_id)
 	return 0;
 }
 
+/* The FW acknowledges a pending tiler OOM event by itself when the group is
+ * resumed. Until it reports a new one, the heap information in the output
+ * interface can be the one of another group, and nobody waits for a chunk.
+ */
+static bool cs_slot_tiler_oom_is_pending(struct panthor_fw_cs_iface *cs_iface)
+{
+	return (READ_ONCE(cs_iface->input->req) ^
+		READ_ONCE(cs_iface->output->ack)) & CS_TILER_OOM;
+}
+
+static void cs_slot_get_oom_info(struct panthor_fw_cs_iface *cs_iface,
+				 struct panthor_heap_oom_info *info)
+{
+	info->heap_address = cs_iface->output->heap_address;
+	info->vt_start = cs_iface->output->heap_vt_start;
+	info->vt_end = cs_iface->output->heap_vt_end;
+	info->frag_end = cs_iface->output->heap_frag_end;
+}
+
+static void group_queue_tiler_oom_work(struct panthor_group *group, u32 queue_mask)
+{
+	atomic_or(queue_mask, &group->tiler_oom);
+
+	/* We don't use group_queue_work() here because we want to queue the
+	 * work item to the heap_alloc_wq.
+	 */
+	group_get(group);
+	if (!queue_work(group->ptdev->scheduler->heap_alloc_wq, &group->tiler_oom_work))
+		group_put(group);
+}
+
+static bool
+group_can_run(struct panthor_group *group)
+{
+	return group->state != PANTHOR_CS_GROUP_TERMINATED &&
+	       group->state != PANTHOR_CS_GROUP_UNKNOWN_STATE &&
+	       !group->destroyed && group->fatal_queues == 0 &&
+	       !group->timedout && !panthor_vm_is_destroyed(group->vm);
+}
+
+/* Save the tiler heap state of all queues before the group leaves its slot. */
+static void group_save_heap_state_locked(struct panthor_group *group)
+{
+	lockdep_assert_held(&group->ptdev->scheduler->lock);
+
+	group->suspended_tiler_oom = 0;
+
+	/* The group won't be resumed. */
+	if (group->state != PANTHOR_CS_GROUP_SUSPENDED || !group_can_run(group))
+		return;
+
+	for (u32 i = 0; i < group->queue_count; i++) {
+		struct panthor_fw_cs_iface *cs_iface =
+			panthor_fw_get_cs_iface(group->ptdev, group->csg_id, i);
+		struct panthor_queue *queue = group->queues[i];
+
+		queue->heap.chunk = cs_iface->input->heap_start;
+		if (cs_slot_tiler_oom_is_pending(cs_iface)) {
+			cs_slot_get_oom_info(cs_iface, &queue->heap.oom);
+			group->suspended_tiler_oom |= BIT(i);
+		}
+	}
+}
+
 /**
  * group_unbind_locked() - Unbind a group from a slot.
  * @group: Group to unbind.
@@ -1020,14 +1125,21 @@ group_unbind_locked(struct panthor_group *group)
 	if (drm_WARN_ON(&ptdev->base, group->state == PANTHOR_CS_GROUP_ACTIVE))
 		return -EINVAL;
 
+	group_save_heap_state_locked(group);
+
 	slot = &ptdev->scheduler->csg_slots[group->csg_id];
 	panthor_vm_idle(group->vm);
 	group->csg_id = -1;
 
-	/* Tiler OOM events will be re-issued next time the group is scheduled. */
+	/* Only the events that were pending when the group was suspended matter.
+	 * They have to be processed before the group is resumed.
+	 */
 	atomic_set(&group->tiler_oom, 0);
 	if (cancel_work(&group->tiler_oom_work))
 		group_put(group);
+
+	if (group->suspended_tiler_oom)
+		group_queue_tiler_oom_work(group, group->suspended_tiler_oom);
 
 	for (u32 i = 0; i < group->queue_count; i++)
 		group->queues[i]->doorbell_id = -1;
@@ -1067,6 +1179,8 @@ cs_slot_prog_locked(struct panthor_device *ptdev, u32 csg_id, u32 cs_id)
 	cs_iface->input->config = CS_CONFIG_PRIORITY(queue->priority) |
 				  CS_CONFIG_DOORBELL(queue->doorbell_id);
 	cs_iface->input->ack_irq_mask = ~0;
+	cs_iface->input->heap_start = queue->heap.chunk;
+	cs_iface->input->heap_end = queue->heap.chunk;
 	panthor_fw_update_reqs(cs_iface, req,
 			       CS_IDLE_SYNC_WAIT |
 			       CS_IDLE_EMPTY |
@@ -1440,10 +1554,11 @@ static int group_process_tiler_oom(struct panthor_group *group, u32 cs_id)
 {
 	struct panthor_device *ptdev = group->ptdev;
 	struct panthor_scheduler *sched = ptdev->scheduler;
-	u32 renderpasses_in_flight, pending_frag_count;
+	struct panthor_queue *queue = group->queues[cs_id];
 	struct panthor_heap_pool *heaps = NULL;
-	u64 heap_address, new_chunk_va = 0;
-	u32 vt_start, vt_end, frag_end;
+	struct panthor_heap_oom_info info = {};
+	u64 new_chunk_va = 0;
+	bool pending = false;
 	int ret, csg_id;
 
 	mutex_lock(&sched->lock);
@@ -1452,35 +1567,38 @@ static int group_process_tiler_oom(struct panthor_group *group, u32 cs_id)
 		struct panthor_fw_cs_iface *cs_iface;
 
 		cs_iface = panthor_fw_get_cs_iface(ptdev, csg_id, cs_id);
-		heaps = panthor_vm_get_heap_pool(group->vm, false);
-		heap_address = cs_iface->output->heap_address;
-		vt_start = cs_iface->output->heap_vt_start;
-		vt_end = cs_iface->output->heap_vt_end;
-		frag_end = cs_iface->output->heap_frag_end;
-		renderpasses_in_flight = vt_start - frag_end;
-		pending_frag_count = vt_end - frag_end;
+		pending = cs_slot_tiler_oom_is_pending(cs_iface);
+		if (pending)
+			cs_slot_get_oom_info(cs_iface, &info);
+	} else if (group->suspended_tiler_oom & BIT(cs_id)) {
+		pending = true;
+		info = queue->heap.oom;
 	}
+
+	if (pending)
+		heaps = panthor_vm_get_heap_pool(group->vm, false);
 	mutex_unlock(&sched->lock);
 
-	/* The group got scheduled out, we stop here. We will get a new tiler OOM event
-	 * when it's scheduled again.
-	 */
-	if (unlikely(csg_id < 0))
+	/* The event was already processed, or the group won't run anymore. */
+	if (!pending)
 		return 0;
 
 	if (IS_ERR(heaps)) {
 		ret = -EINVAL;
 		heaps = NULL;
-	} else if (frag_end > vt_end || vt_end >= vt_start) {
+	} else if (info.frag_end > info.vt_end || info.vt_end >= info.vt_start) {
 		ret = -EINVAL;
 	} else {
 		/* We do the allocation without holding the scheduler lock to avoid
 		 * blocking the scheduling.
 		 */
-		ret = panthor_heap_grow(heaps, heap_address,
-					renderpasses_in_flight,
-					pending_frag_count, &new_chunk_va);
+		ret = panthor_heap_grow(heaps, info.heap_address,
+					info.vt_start - info.frag_end,
+					info.vt_end - info.frag_end, &new_chunk_va);
 	}
+
+	mutex_lock(&sched->lock);
+	csg_id = group->csg_id;
 
 	/* If the heap context doesn't have memory for us, we want to let the
 	 * FW try to reclaim memory by waiting for fragment jobs to land or by
@@ -1488,14 +1606,24 @@ static int group_process_tiler_oom(struct panthor_group *group, u32 cs_id)
 	 * implement incremental rendering.
 	 */
 	if (ret && ret != -ENOMEM) {
+		bool could_run = group_can_run(group);
+
 		drm_warn(&ptdev->base, "Failed to extend the tiler heap\n");
 		group->fatal_queues |= BIT(cs_id);
-		sched_queue_delayed_work(sched, tick, 0);
+		group->suspended_tiler_oom = 0;
+		if (csg_id >= 0) {
+			sched_queue_delayed_work(sched, tick, 0);
+		} else if (could_run && !atomic_read(&sched->reset.in_progress)) {
+			/* The tick only terminates groups that are on slot. */
+			list_del_init(&group->run_node);
+			list_del_init(&group->wait_node);
+			group_queue_work(group, term);
+		}
+		mutex_unlock(&sched->lock);
 		goto out_put_heap_pool;
 	}
 
-	mutex_lock(&sched->lock);
-	csg_id = group->csg_id;
+	pending = false;
 	if (csg_id >= 0) {
 		struct panthor_fw_csg_iface *csg_iface;
 		struct panthor_fw_cs_iface *cs_iface;
@@ -1503,20 +1631,31 @@ static int group_process_tiler_oom(struct panthor_group *group, u32 cs_id)
 		csg_iface = panthor_fw_get_csg_iface(ptdev, csg_id);
 		cs_iface = panthor_fw_get_cs_iface(ptdev, csg_id, cs_id);
 
-		cs_iface->input->heap_start = new_chunk_va;
-		cs_iface->input->heap_end = new_chunk_va;
-		panthor_fw_update_reqs(cs_iface, req, cs_iface->output->ack, CS_TILER_OOM);
-		panthor_fw_toggle_reqs(csg_iface, doorbell_req, doorbell_ack, BIT(cs_id));
-		panthor_fw_ring_csg_doorbells(ptdev, BIT(csg_id));
+		pending = cs_slot_tiler_oom_is_pending(cs_iface);
+		if (pending) {
+			cs_iface->input->heap_start = new_chunk_va;
+			cs_iface->input->heap_end = new_chunk_va;
+			panthor_fw_update_reqs(cs_iface, req, cs_iface->output->ack, CS_TILER_OOM);
+			panthor_fw_toggle_reqs(csg_iface, doorbell_req, doorbell_ack, BIT(cs_id));
+			panthor_fw_ring_csg_doorbells(ptdev, BIT(csg_id));
+		}
+	} else if (group->suspended_tiler_oom & BIT(cs_id)) {
+		/* The group was suspended in the meantime. The FW gets the
+		 * chunk when the group is resumed, which is possible now.
+		 */
+		pending = true;
+		queue->heap.chunk = new_chunk_va;
+		group->suspended_tiler_oom &= ~BIT(cs_id);
+		if (!group->suspended_tiler_oom)
+			sched_queue_delayed_work(sched, tick, 0);
 	}
 	mutex_unlock(&sched->lock);
 
-	/* We allocated a chunck, but couldn't link it to the heap
-	 * context because the group was scheduled out while we were
-	 * allocating memory. We need to return this chunk to the heap.
+	/* We allocated a chunk, but nobody needs it anymore. We need to return
+	 * this chunk to the heap.
 	 */
-	if (unlikely(csg_id < 0 && new_chunk_va))
-		panthor_heap_return_chunk(heaps, heap_address, new_chunk_va);
+	if (unlikely(!pending && new_chunk_va))
+		panthor_heap_return_chunk(heaps, info.heap_address, new_chunk_va);
 
 	ret = 0;
 
@@ -1554,14 +1693,7 @@ cs_slot_process_tiler_oom_event_locked(struct panthor_device *ptdev,
 	if (drm_WARN_ON(&ptdev->base, !group))
 		return;
 
-	atomic_or(BIT(cs_id), &group->tiler_oom);
-
-	/* We don't use group_queue_work() here because we want to queue the
-	 * work item to the heap_alloc_wq.
-	 */
-	group_get(group);
-	if (!queue_work(sched->heap_alloc_wq, &group->tiler_oom_work))
-		group_put(group);
+	group_queue_tiler_oom_work(group, BIT(cs_id));
 }
 
 static bool cs_slot_process_irq_locked(struct panthor_device *ptdev,
@@ -1912,15 +2044,6 @@ group_is_idle(struct panthor_group *group)
 	return hweight32(inactive_queues) == group->queue_count;
 }
 
-static bool
-group_can_run(struct panthor_group *group)
-{
-	return group->state != PANTHOR_CS_GROUP_TERMINATED &&
-	       group->state != PANTHOR_CS_GROUP_UNKNOWN_STATE &&
-	       !group->destroyed && group->fatal_queues == 0 &&
-	       !group->timedout && !panthor_vm_is_destroyed(group->vm);
-}
-
 static void
 tick_ctx_pick_groups_from_list(const struct panthor_scheduler *sched,
 			       struct panthor_sched_tick_ctx *ctx,
@@ -1937,6 +2060,10 @@ tick_ctx_pick_groups_from_list(const struct panthor_scheduler *sched,
 		u32 i;
 
 		if (!group_can_run(group))
+			continue;
+
+		/* The FW needs the new tiler heap chunk to resume this group. */
+		if (group->suspended_tiler_oom)
 			continue;
 
 		if (skip_idle_groups && group_is_idle(group))
