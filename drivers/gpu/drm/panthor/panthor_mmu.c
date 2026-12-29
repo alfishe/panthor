@@ -671,6 +671,28 @@ bool panthor_vm_is_unusable(struct panthor_vm *vm)
 	return vm->unusable;
 }
 
+/**
+ * panthor_vm_set_destroyed() - Flag a VM as destroyed
+ * @vm: VM to flag.
+ *
+ * Called by the scheduler with its lock held.
+ */
+void panthor_vm_set_destroyed(struct panthor_vm *vm)
+{
+	vm->destroyed = true;
+}
+
+/**
+ * panthor_vm_is_destroyed() - Check if a VM was destroyed
+ * @vm: VM to check.
+ *
+ * Return: true if the VM was destroyed, false otherwise.
+ */
+bool panthor_vm_is_destroyed(struct panthor_vm *vm)
+{
+	return vm->destroyed;
+}
+
 static void panthor_vm_release_as_locked(struct panthor_vm *vm)
 {
 	struct panthor_device *ptdev = vm->ptdev;
@@ -1533,11 +1555,8 @@ static void panthor_vm_destroy(struct panthor_vm *vm)
 	if (!vm)
 		return;
 
-	vm->destroyed = true;
-
 	/* Tell scheduler to stop all GPU work related to this VM */
-	if (refcount_read(&vm->as.active_cnt) > 0)
-		panthor_sched_prepare_for_vm_destruction(vm->ptdev);
+	panthor_sched_prepare_for_vm_destruction(vm->ptdev, vm);
 
 	mutex_lock(&vm->heaps.lock);
 	panthor_heap_pool_destroy(vm->heaps.pool);
