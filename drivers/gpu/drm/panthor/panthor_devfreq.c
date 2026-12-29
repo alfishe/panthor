@@ -303,11 +303,27 @@ void panthor_devfreq_resume(struct panthor_device *ptdev)
 void panthor_devfreq_suspend(struct panthor_device *ptdev)
 {
 	struct panthor_devfreq *pdevfreq = ptdev->devfreq;
+	struct devfreq *devfreq = pdevfreq->devfreq;
+	unsigned long freq;
 
-	if (!pdevfreq->devfreq)
+	if (!devfreq)
 		return;
 
-	drm_WARN_ON(&ptdev->base, devfreq_suspend_device(pdevfreq->devfreq));
+	mutex_lock(&devfreq->lock);
+	freq = devfreq->previous_freq;
+	mutex_unlock(&devfreq->lock);
+
+	drm_WARN_ON(&ptdev->base, devfreq_suspend_device(devfreq));
+
+	/* If the OPP table has a suspend frequency (opp-suspend), devfreq has
+	 * just switched to it, and recorded that one as the frequency to go
+	 * back to. Put the right one there. A new target set while the device
+	 * is suspended (limits changed) replaces it, as it should.
+	 */
+	mutex_lock(&devfreq->lock);
+	if (devfreq->suspend_freq && devfreq->previous_freq == devfreq->suspend_freq)
+		devfreq->resume_freq = freq;
+	mutex_unlock(&devfreq->lock);
 }
 
 void panthor_devfreq_record_busy(struct panthor_device *ptdev)
