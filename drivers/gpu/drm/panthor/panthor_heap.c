@@ -2,6 +2,7 @@
 /* Copyright 2023 Collabora ltd. */
 
 #include <linux/iosys-map.h>
+#include <linux/mm.h>
 #include <linux/rwsem.h>
 
 #include <drm/panthor_drm.h>
@@ -423,6 +424,25 @@ out_unlock:
 	return ret;
 }
 
+/* How far a heap can grow past the limit asked by the userspace driver. */
+#define HEAP_MAX_CHUNKS_FACTOR	4
+
+/* The maximum number of chunks is where the userspace driver wants incremental
+ * rendering to start. But a group that is suspended before or during that
+ * sometimes never makes progress again: the FW waits for resources until the
+ * job times out. So don't get there while the system has plenty of memory.
+ */
+static bool panthor_heap_is_full(struct panthor_heap *heap)
+{
+	u32 chunk_count = heap->chunk_count;
+
+	if (chunk_count < heap->max_chunks)
+		return false;
+
+	return chunk_count / HEAP_MAX_CHUNKS_FACTOR >= heap->max_chunks ||
+	       si_mem_available() < totalram_pages() / 4;
+}
+
 /**
  * panthor_heap_grow() - Make a heap context grow.
  * @pool: The pool this heap belongs to.
@@ -460,13 +480,13 @@ int panthor_heap_grow(struct panthor_heap_pool *pool,
 		goto out_unlock;
 	}
 
-	/* If we reached the target in-flight render passes, or if we
-	 * reached the maximum number of chunks, let the FW figure another way to
+	/* If we reached the target in-flight render passes, or if the heap
+	 * can't grow anymore, let the FW figure another way to
 	 * find some memory (wait for render passes to finish, or call the exception
 	 * handler provided by the userspace driver, if any).
 	 */
 	if (renderpasses_in_flight > heap->target_in_flight ||
-	    heap->chunk_count >= heap->max_chunks) {
+	    panthor_heap_is_full(heap)) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
