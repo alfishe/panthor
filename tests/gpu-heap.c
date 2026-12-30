@@ -1,6 +1,7 @@
 // Load for test-gpu-heap.sh: frames with so much geometry that the GPU's tiler heap has to grow while they are drawn.
-// Every frame uses a new context, because a heap that has grown stays large. The picture is checked.
-//   gpu-heap SECONDS     prints "FRAMES WRONG", exit 0: no wrong frame
+// Every frame uses a new context, because a heap that has grown stays large; with "keep" one context draws them all.
+// 4 DRAWS need 220 MB of heap, more than Mesa's limit of 128 MB. The picture is checked.
+//   gpu-heap SECONDS [DRAWS [keep]]     prints "FRAMES WRONG", exit 0: no wrong frame
 //   cc -O2 gpu-heap.c -o gpu-heap -lEGL -lGLESv2
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -31,6 +32,7 @@ static GLuint shader(GLenum type, const char *text) {
 
 int main(int argc, char **argv) {
 	time_t end = time(NULL) + (argc > 1 ? atoi(argv[1]) : 10);
+	int draws = argc > 2 ? atoi(argv[2]) : 1, keep = argc > 3;
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
 	EGLDisplay d = get ? get(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL) : EGL_NO_DISPLAY;
 	if (!eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) { fprintf(stderr, "no EGL\n"); return 2; }
@@ -39,23 +41,28 @@ int main(int argc, char **argv) {
 	if (!eglChooseConfig(d, ca, &cfg, 1, &n) || !n) { fprintf(stderr, "no EGL config\n"); return 2; }
 	static unsigned char px[SIZE * SIZE * 4];
 	int frames = 0, wrong = 0;
+	EGLContext x = EGL_NO_CONTEXT;
 	while (time(NULL) < end) {
-		EGLint xa[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE };
-		EGLContext x = eglCreateContext(d, cfg, EGL_NO_CONTEXT, xa);
-		if (!x || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, x)) { fprintf(stderr, "no context\n"); return 2; }
-		if (!frames && !strstr((const char *)glGetString(GL_RENDERER), "Mali")) { fprintf(stderr, "not the Mali GPU\n"); return 2; }
-		GLuint p = glCreateProgram(), t, f, v; GLint ok;
-		glAttachShader(p, shader(GL_VERTEX_SHADER, vs)); glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
-		glLinkProgram(p); glGetProgramiv(p, GL_LINK_STATUS, &ok); if (!ok) { fprintf(stderr, "link\n"); return 2; }
-		glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIZE, SIZE);
-		glGenFramebuffers(1, &f); glBindFramebuffer(GL_FRAMEBUFFER, f);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
-		glGenVertexArrays(1, &v); glBindVertexArray(v); glUseProgram(p); glViewport(0, 0, SIZE, SIZE);
-		glClearColor(1, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); glDrawArrays(GL_TRIANGLES, 0, GRID * GRID * 6);
+		if (!frames || !keep) {
+			EGLint xa[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE };
+			x = eglCreateContext(d, cfg, EGL_NO_CONTEXT, xa);
+			if (!x || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, x)) { fprintf(stderr, "no context\n"); return 2; }
+			if (!frames && !strstr((const char *)glGetString(GL_RENDERER), "Mali")) { fprintf(stderr, "not the Mali GPU\n"); return 2; }
+			GLuint p = glCreateProgram(), t, f, v; GLint ok;
+			glAttachShader(p, shader(GL_VERTEX_SHADER, vs)); glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+			glLinkProgram(p); glGetProgramiv(p, GL_LINK_STATUS, &ok); if (!ok) { fprintf(stderr, "link\n"); return 2; }
+			glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIZE, SIZE);
+			glGenFramebuffers(1, &f); glBindFramebuffer(GL_FRAMEBUFFER, f);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+			glGenVertexArrays(1, &v); glBindVertexArray(v); glUseProgram(p); glViewport(0, 0, SIZE, SIZE);
+		}
+		glClearColor(1, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+		for (int i = 0; i < draws; i++) glDrawArrays(GL_TRIANGLES, 0, GRID * GRID * 6);
 		glReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, px);
 		int bad = glGetError() != GL_NO_ERROR;
 		for (int i = 0; i < SIZE * SIZE; i++) bad += px[i * 4] != 0 || px[i * 4 + 1] != 255 || px[i * 4 + 2] != (i % SIZE & 255);
 		frames++; wrong += bad != 0;
+		if (keep) continue;
 		eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, x);
 	}
 	printf("%d %d\n", frames, wrong);
